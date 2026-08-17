@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Wiki Clean Text Extractor for X3 (REST API)</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background-color: #f4f4f9;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      margin: 0;
+    }
+    .card {
+      background: white;
+      padding: 2rem;
+      border-radius: 12px;
+      box-shadow: 0 4px 15px rgba(0,0,0,0.1);
+      width: 100%;
+      max-width: 500px;
+    }
+    h2 { margin-top: 0; color: #333; }
+    p { color: #666; font-size: 0.9rem; }
+    input[type="text"] {
+      width: 100%;
+      padding: 12px;
+      margin: 1rem 0;
+      border: 1px solid #ccc;
+      border-radius: 6px;
+      box-sizing: border-box;
+      font-size: 1rem;
+    }
+    button {
+      width: 100%;
+      padding: 12px;
+      background-color: #0066cc;
+      color: white;
+      border: none;
+      border-radius: 6px;
+      font-size: 1rem;
+      cursor: pointer;
+      font-weight: bold;
+    }
+    button:hover { background-color: #0052a3; }
+    #status { margin-top: 1rem; font-size: 0.9rem; color: #d9534f; }
+  </style>
+</head>
+<body>
+
+  <div class="card">
+    <h2>Wiki Text Extractor for X3</h2>
+    <p>Paste a Wikipedia URL to extract clean e-reader text using Wikipedia's REST API.</p>
+
+    <input type="text" id="wikiUrl" placeholder="https://en.wikipedia.org/wiki/Make_(software)" />
+    <button onclick="extractAndDownload()">Extract & Download .txt</button>
+
+    <div id="status"></div>
+  </div>
+
+  <script>
+    async function extractAndDownload() {
+      const input = document.getElementById('wikiUrl').value.trim();
+      const status = document.getElementById('status');
+      status.style.color = '#666';
+      status.innerText = 'Fetching article via Wikipedia REST API...';
+
+      if (!input) {
+        status.style.color = '#d9534f';
+        status.innerText = 'Please paste a valid Wikipedia URL.';
+        return;
+      }
+
+      try {
+        // 1. Extract language code and title slug from URL
+        const urlObj = new URL(input);
+        const hostParts = urlObj.hostname.split('.');
+        const lang = hostParts.length >= 3 ? hostParts[0] : 'en';
+
+        const pathSegments = urlObj.pathname.split('/');
+        const wikiIndex = pathSegments.indexOf('wiki');
+        if (wikiIndex === -1 || !pathSegments[wikiIndex + 1]) {
+          throw new Error('Invalid Wikipedia URL format.');
+        }
+
+        const rawTitle = pathSegments.slice(wikiIndex + 1).join('/');
+        const displayTitle = decodeURIComponent(rawTitle).replace(/_/g, ' ');
+
+        // 2. Fetch clean semantic HTML via Wikipedia REST API (Parsoid)
+        const restApiUrl = `https://${lang}.wikipedia.org/api/rest_v1/page/html/${encodeURIComponent(rawTitle)}`;
+
+        const response = await fetch(restApiUrl);
+        if (!response.ok) {
+          throw new Error(`Wikipedia API Error: Article not found (${response.status})`);
+        }
+
+        const cleanHtml = await response.text();
+
+        // 3. Parse REST API HTML with DOMParser
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(cleanHtml, 'text/html');
+        const contentDiv = doc.body;
+
+        // Cutoff unwanted trailing reference sections
+        const sectionsToCut = ['see also', 'references', 'further reading', 'external links', 'notes', 'explanatory notes', 'citations'];
+        const allHeadings = contentDiv.querySelectorAll('h2, h3, h4');
+        let cutPointNode = null;
+
+        for (const h of allHeadings) {
+          const text = h.textContent.toLowerCase().trim();
+          const id = (h.id || '').toLowerCase();
+
+          if (sectionsToCut.some(sec => text === sec || id === sec || id === sec.replace(/ /g, '_'))) {
+            let topLevel = h;
+            while (topLevel.parentElement && topLevel.parentElement !== contentDiv) {
+              topLevel = topLevel.parentElement;
+            }
+            cutPointNode = topLevel;
+            break;
+          }
+        }
+
+        if (cutPointNode) {
+          let curr = cutPointNode;
+          while (curr) {
+            const next = curr.nextElementSibling;
+            curr.remove();
+            curr = next;
+          }
+        }
+
+        // Remove references, styles, scripts, and media metadata
+        doc.querySelectorAll('style, script, sup.reference, [typeof*="mw:Extension/ref"]').forEach(el => el.remove());
+
+        // Replace Images -> [IMAGE]
+        doc.querySelectorAll('img, figure').forEach(img => {
+          if (img.parentNode) {
+            img.parentNode.replaceChild(doc.createTextNode('\n\n[IMAGE]\n\n'), img);
+          }
+        });
+
+        // Replace Math Tags -> [MATH_EQUATION]
+        doc.querySelectorAll('math, [data-mw*="math"]').forEach(math => {
+          if (math.parentNode) {
+            math.parentNode.replaceChild(doc.createTextNode(' [MATH_EQUATION] '), math);
+          }
+        });
+
+        // 1. Format Standalone Code Blocks (<pre>, syntaxhighlight wrappers) with guaranteed line breaks
+        const blockSelectors = 'pre, figure[typeof*="syntaxhighlight"], div[class*="mw-highlight"], div[class*="mw-code"]';
+        doc.querySelectorAll(blockSelectors).forEach(codeBlock => {
+          if (codeBlock.tagName.toLowerCase() !== 'pre' && codeBlock.querySelector('pre')) {
+            return; // Skip parent containers to avoid double formatting
+          }
+
+          const text = codeBlock.textContent.replace(/\r\n/g, '\n').trim();
+          if (text && codeBlock.parentNode) {
+            const formatted = `\n\n--------------------\n${text}\n--------------------\n\n`;
+            codeBlock.parentNode.replaceChild(doc.createTextNode(formatted), codeBlock);
+          }
+        });
+
+        // 2. Format Inline Code (<code> tags NOT inside a code block)
+        doc.querySelectorAll('code').forEach(code => {
+          if (code.closest('pre') || code.closest('figure') || code.closest('div[class*="mw-highlight"]')) {
+            return;
+          }
+
+          const text = code.textContent.replace(/\r\n/g, '\n').trim();
+          if (text && code.parentNode) {
+            code.parentNode.replaceChild(doc.createTextNode(` -- ${text} -- `), code);
+          }
+        });
+
+        // Format Headings
+        for (let level = 2; level <= 6; level++) {
+          const markers = '='.repeat(level);
+          doc.querySelectorAll(`h${level}`).forEach(h => {
+            const text = h.textContent.trim();
+            if (text && h.parentNode) {
+              h.parentNode.replaceChild(doc.createTextNode(`\n\n${markers} ${text} ${markers}\n\n`), h);
+            }
+          });
+        }
+
+        // Format List Items
+        doc.querySelectorAll('li').forEach(li => {
+          const text = li.textContent.trim();
+          if (text && li.parentNode) {
+            li.parentNode.replaceChild(doc.createTextNode(`\n- ${text}`), li);
+          }
+        });
+
+        // Format Definition Lists
+        doc.querySelectorAll('dt').forEach(dt => {
+          const text = dt.textContent.trim();
+          if (text && dt.parentNode) {
+            dt.parentNode.replaceChild(doc.createTextNode(`\n\n${text}:`), dt);
+          }
+        });
+
+        doc.querySelectorAll('dd').forEach(dd => {
+          const text = dd.textContent.trim();
+          if (text && dd.parentNode) {
+            dd.parentNode.replaceChild(doc.createTextNode(`\n  ${text}\n`), dd);
+          }
+        });
+
+        // Extract raw text preserving literal newlines from text nodes
+        let formattedText = contentDiv.textContent;
+
+        // Post-Process Whitespace & Blank Lines
+        formattedText = formattedText
+          .replace(/\r\n/g, '\n')
+          .replace(/[ \t]+\n/g, '\n') // strip trailing spaces before newlines
+          .replace(/\n{4,}/g, '\n\n\n') // normalize excessive newlines to max 3
+          .trim();
+
+        // Add Title Header
+        const finalDocument = `${displayTitle.toUpperCase()}\n${'='.repeat(displayTitle.length)}\n\n${formattedText}`;
+
+        // Generate Filename----
+        const fileName = displayTitle
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '') + '.txt';
+
+        // Trigger Download
+        downloadFile(finalDocument, fileName);
+        status.style.color = '#28a745';
+        status.innerText = `Success! Saved as ${fileName}`;
+
+      } catch (err) {
+        status.style.color = '#d9534f';
+        status.innerText = err.message || 'Error processing request.';
+      }
+    }
+
+    function downloadFile(content, fileName) {
+      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    }
+  </script>
+
+</body>
+</html>
